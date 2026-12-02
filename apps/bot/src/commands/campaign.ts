@@ -64,26 +64,133 @@ function campaignEmbed(camp: CampaignRecord) {
   };
 }
 
+const THREAD_LINE_MAX = 150;
+const THREAD_FIELD_MAX = 1024;
+const EMBED_FIELDS_MAX = 25;
+const EMBED_CHARS_MAX = 6000;
+
+interface EmbedField {
+  name: string;
+  value: string;
+  inline: boolean;
+}
+
+/** One thread line's tail: `S4`, `before Scribe` when opened is 0, or the close kind. */
+function threadDetail(t: ThreadRow): string {
+  if (t.status !== 'open') return t.status === 'retired' ? 'retired' : 'resolved';
+  const opened = Number(t.opened) || 0;
+  return opened === 0 ? 'before Scribe' : `S${opened}`;
+}
+
+/**
+ * Numbered Markdown lines for one bucket of threads (`1. <text> · S4`), numbered
+ * from 1, each line clamped to ~150 chars. Whole lines only: the rows are packed
+ * into chunks of at most maxChars (a second chunk becomes its own embed field,
+ * e.g. `Major (9–14)`). Pure - easy to read and to test by eye.
+ */
+function formatThreadLines(rows: ThreadRow[], maxChars: number): string[] {
+  const chunks: string[][] = [];
+  let cur: string[] = [];
+  let len = 0;
+  rows.forEach((t, i) => {
+    const line = `${i + 1}. ${clampField(`${t.text} · ${threadDetail(t)}`, THREAD_LINE_MAX)}`;
+    const cost = len === 0 ? line.length : len + 1 + line.length;
+    if (len > 0 && cost > maxChars) {
+      chunks.push(cur);
+      cur = [line];
+      len = line.length;
+    } else {
+      cur.push(line);
+      len = cost;
+    }
+  });
+  if (cur.length) chunks.push(cur);
+  return chunks.map((c) => c.join('\n'));
+}
+
+/** Trim whole lines off a field's end until the "…and N more" note fits. */
+function appendMoreSuffix(value: string, dropped: number): { value: string; lines: number } {
+  let v = value;
+  let n = dropped;
+  let suffix = `\n…and ${n} more (see the bible page)`;
+  while (v.length + suffix.length > THREAD_FIELD_MAX && v.includes('\n')) {
+    v = v.slice(0, v.lastIndexOf('\n'));
+    n += 1;
+    suffix = `\n…and ${n} more (see the bible page)`;
+  }
+  return { value: clampField(`${v}${suffix}`, THREAD_FIELD_MAX), lines: v.split('\n').length };
+}
+
+/**
+ * Embed fields for one bucket (Major, Minor or Recently closed). Splitting into
+ * `Major (1–8)` / `Major (9–14)` comes first; lines are only dropped (with
+ * `…and N more (see the bible page)`) once the field or character budget is spent.
+ */
+function threadBucketFields(label: string, empty: string, rows: ThreadRow[], fieldBudget: number, charBudget: number): EmbedField[] {
+  if (!rows.length) return [{ name: `${label} (0)`, value: empty, inline: false }];
+  const chunks = formatThreadLines(rows, THREAD_FIELD_MAX);
+  const values: string[] = [];
+  const ranges: [number, number][] = [];
+  let lineNo = 0;
+  let chars = 0;
+  for (const chunk of chunks) {
+    if (values.length >= fieldBudget || chars + chunk.length > charBudget) break;
+    const count = chunk.split('\n').length;
+    ranges.push([lineNo + 1, lineNo + count]);
+    values.push(chunk);
+    lineNo += count;
+    chars += chunk.length;
+  }
+  const dropped = rows.length - lineNo;
+  if (dropped > 0) {
+    const last = values.length - 1;
+    const trimmed = appendMoreSuffix(values[last], dropped);
+    values[last] = trimmed.value;
+    ranges[last][1] = ranges[last][0] + trimmed.lines - 1;
+  }
+  return values.map((value, i) => ({
+    name: values.length === 1 && !dropped ? `${label} (${rows.length})` : `${label} (${ranges[i][0]}–${ranges[i][1]})`,
+    value,
+    inline: false
+  }));
+}
+
+/** Major then Minor (or one bucket), kept inside Discord's 25-field / 6000-char embed limits. */
+function threadEmbedFields(buckets: { label: string; empty: string; rows: ThreadRow[] }[]): EmbedField[] {
+  const fields: EmbedField[] = [];
+  let usedChars = 0;
+  buckets.forEach((b, i) => {
+    const rest = buckets.length - i - 1;
+    const fs = threadBucketFields(
+      b.label,
+      b.empty,
+      b.rows,
+      Math.max(1, EMBED_FIELDS_MAX - fields.length - rest),
+      Math.max(THREAD_FIELD_MAX, EMBED_CHARS_MAX - usedChars - 16 * rest)
+    );
+    fs.forEach((f) => (usedChars += f.value.length));
+    fields.push(...fs);
+  });
+  return fields;
+}
+
 function openThreadsEmbed(camp: CampaignRecord, threads: ThreadRow[]) {
-  const majors = threads.filter((t) => t.importance === 'major').map((t) => t.text);
-  const minors = threads.filter((t) => t.importance === 'minor').map((t) => t.text);
   return {
     title: `Threads — ${camp.name} (${camp.slug})`,
     color: EMBED_COLOR,
-    fields: [
-      { name: `Major (${majors.length})`, value: clampField(majors.join('\n') || '*none open*'), inline: false },
-      { name: `Minor (${minors.length})`, value: clampField(minors.join('\n') || '*none*'), inline: false }
-    ],
+    fields: threadEmbedFields([
+      { label: 'Major', empty: '*none open*', rows: threads.filter((t) => t.importance === 'major') },
+      { label: 'Minor', empty: '*none*', rows: threads.filter((t) => t.importance === 'minor') }
+    ]),
     footer: { text: 'scribe' }
   };
 }
 
 function closedThreadsEmbed(camp: CampaignRecord, threads: ThreadRow[]) {
-  const lines = threads.map((t) => `${t.text} — closed as \`${t.status === 'retired' ? 'retired' : 'resolved'}\``);
   return {
     title: `Closed threads — ${camp.name} (${camp.slug})`,
     color: EMBED_COLOR,
-    fields: [{ name: `Recently closed (${lines.length})`, value: clampField(lines.join('\n') || '*none closed*'), inline: false }],
+    fields: threadEmbedFields([{ label: 'Recently closed', empty: '*none closed*', rows: threads }]),
     footer: { text: 'scribe' }
   };
 }
@@ -205,8 +312,27 @@ export default class Campaign extends GeneralCommand {
         {
           type: CommandOptionType.SUB_COMMAND_GROUP,
           name: 'thread',
-          description: 'Close, reopen or re-rank one story thread.',
+          description: 'Add, close, reopen or re-rank a story thread.',
           options: [
+            {
+              type: CommandOptionType.SUB_COMMAND,
+              name: 'add',
+              description: 'Add a story thread by hand.',
+              options: [
+                { type: CommandOptionType.STRING, name: 'text', description: 'The thread (up to 200 chars)', required: true, max_length: 200 },
+                {
+                  type: CommandOptionType.STRING,
+                  name: 'importance',
+                  description: 'major or minor (default: major)',
+                  choices: [
+                    { name: 'major', value: 'major' },
+                    { name: 'minor', value: 'minor' }
+                  ]
+                },
+                { type: CommandOptionType.STRING, name: 'note', description: 'Optional context (up to 200 chars)', max_length: 200 },
+                { type: CommandOptionType.STRING, name: 'campaign', description: "Campaign slug (default: this channel's campaign)" }
+              ]
+            },
             {
               type: CommandOptionType.SUB_COMMAND,
               name: 'close',
@@ -512,6 +638,25 @@ export default class Campaign extends GeneralCommand {
           if (!camp) return { content: 'No campaign found for this channel.', ephemeral: true };
           if (!canActOnThreads(camp, actor, isAdmin))
             return { content: `Only a player, GM or server manager can use threads on **${camp.name}**.`, ephemeral: true };
+
+          if (action === 'add') {
+            const text = ((t.text as string) ?? '').trim();
+            if (!text) return { content: 'Give me the thread text to add.', ephemeral: true };
+            const importance = (t.importance as 'major' | 'minor') ?? 'major';
+            try {
+              const row = await scribe.addThread(camp.slug, { text, importance, note: t.note as string | undefined, actor });
+              return { content: `Added (${importance}): ${clampField(row.text)}`, ephemeral: true };
+            } catch (err) {
+              // 409 detail is "already open: <id>" - show that thread's text, not the id.
+              if (err instanceof ScribeApiError && err.status === 409) {
+                const match = /^already open:\s*(.+)$/.exec(err.message);
+                const shown = match ? await this.threadText(camp.slug, match[1].trim()) : err.message;
+                return { content: `Already open: ${clampField(shown)}`, ephemeral: true };
+              }
+              throw err;
+            }
+          }
+
           const id = t.thread as string;
           if (!id) return { content: 'Pick a thread to act on.', ephemeral: true };
 

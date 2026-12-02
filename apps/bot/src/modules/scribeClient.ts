@@ -118,7 +118,7 @@ export interface ThreadRow {
   text: string;
   importance: 'major' | 'minor';
   status: 'open' | 'resolved' | 'retired';
-  opened: string | null;
+  opened: number;
   closed_by?: string | null;
 }
 
@@ -167,6 +167,9 @@ export const scribe = {
 
   listThreads: (slug: string, status: 'open' | 'closed' | 'all' = 'open') =>
     request<ThreadRow[]>('GET', `/campaigns/${encodeURIComponent(slug)}/threads`, undefined, { status }),
+
+  addThread: (slug: string, body: { text: string; importance?: 'major' | 'minor'; note?: string; actor: string }) =>
+    request<ThreadRow>('POST', `/campaigns/${encodeURIComponent(slug)}/threads`, body),
 
   closeThread: (slug: string, id: string, body: { how: 'resolved' | 'retired'; reason?: string; actor: string }) =>
     request<ThreadRow>('POST', `/campaigns/${encodeURIComponent(slug)}/threads/${encodeURIComponent(id)}/close`, body),
