@@ -1,7 +1,7 @@
-import { ChannelType, CommandContext, CommandOptionType, SlashCreator } from 'slash-create';
+import { AutocompleteContext, ChannelType, CommandContext, CommandOptionType, SlashCreator } from 'slash-create';
 
 import GeneralCommand from '../slashCommand.js';
-import { CampaignRecord, scribe, ScribeApiError } from '../modules/scribeClient.js';
+import { CampaignRecord, canActOnThreads, scribe, ScribeApiError, ThreadRow } from '../modules/scribeClient.js';
 
 /**
  * /campaign - link a voice channel, a text channel and a campaign together.
@@ -60,6 +60,30 @@ function campaignEmbed(camp: CampaignRecord) {
       { name: 'Glossary', value: clampField(camp.glossary.length ? camp.glossary.join(', ') : '*empty*'), inline: false },
       { name: 'Bible', value: clampField(bible), inline: false }
     ],
+    footer: { text: 'scribe' }
+  };
+}
+
+function openThreadsEmbed(camp: CampaignRecord, threads: ThreadRow[]) {
+  const majors = threads.filter((t) => t.importance === 'major').map((t) => t.text);
+  const minors = threads.filter((t) => t.importance === 'minor').map((t) => t.text);
+  return {
+    title: `Threads — ${camp.name} (${camp.slug})`,
+    color: EMBED_COLOR,
+    fields: [
+      { name: `Major (${majors.length})`, value: clampField(majors.join('\n') || '*none open*'), inline: false },
+      { name: `Minor (${minors.length})`, value: clampField(minors.join('\n') || '*none*'), inline: false }
+    ],
+    footer: { text: 'scribe' }
+  };
+}
+
+function closedThreadsEmbed(camp: CampaignRecord, threads: ThreadRow[]) {
+  const lines = threads.map((t) => `${t.text} — closed as \`${t.status === 'retired' ? 'retired' : 'resolved'}\``);
+  return {
+    title: `Closed threads — ${camp.name} (${camp.slug})`,
+    color: EMBED_COLOR,
+    fields: [{ name: `Recently closed (${lines.length})`, value: clampField(lines.join('\n') || '*none closed*'), inline: false }],
     footer: { text: 'scribe' }
   };
 }
@@ -168,6 +192,69 @@ export default class Campaign extends GeneralCommand {
             { type: CommandOptionType.STRING, name: 'campaign', description: 'Campaign slug (default: this channel\'s campaign)' },
             { type: CommandOptionType.BOOLEAN, name: 'remove', description: 'Remove the term instead of adding it' }
           ]
+        },
+        {
+          type: CommandOptionType.SUB_COMMAND,
+          name: 'threads',
+          description: 'List open story threads (majors first).',
+          options: [
+            { type: CommandOptionType.STRING, name: 'campaign', description: "Campaign slug (default: this channel's campaign)" },
+            { type: CommandOptionType.BOOLEAN, name: 'closed', description: 'List recently closed threads instead of open ones' }
+          ]
+        },
+        {
+          type: CommandOptionType.SUB_COMMAND_GROUP,
+          name: 'thread',
+          description: 'Close, reopen or re-rank one story thread.',
+          options: [
+            {
+              type: CommandOptionType.SUB_COMMAND,
+              name: 'close',
+              description: 'Close a thread as resolved or retired.',
+              options: [
+                { type: CommandOptionType.STRING, name: 'thread', description: 'Thread to close', required: true, autocomplete: true },
+                {
+                  type: CommandOptionType.STRING,
+                  name: 'how',
+                  description: 'How to close it (default: resolved)',
+                  choices: [
+                    { name: 'resolved', value: 'resolved' },
+                    { name: 'retired', value: 'retired' }
+                  ]
+                },
+                { type: CommandOptionType.STRING, name: 'reason', description: 'Why it is being closed (up to 200 chars)', max_length: 200 },
+                { type: CommandOptionType.STRING, name: 'campaign', description: "Campaign slug (default: this channel's campaign)" }
+              ]
+            },
+            {
+              type: CommandOptionType.SUB_COMMAND,
+              name: 'reopen',
+              description: 'Reopen a closed thread.',
+              options: [
+                { type: CommandOptionType.STRING, name: 'thread', description: 'Thread to reopen', required: true, autocomplete: true },
+                { type: CommandOptionType.STRING, name: 'campaign', description: "Campaign slug (default: this channel's campaign)" }
+              ]
+            },
+            {
+              type: CommandOptionType.SUB_COMMAND,
+              name: 'rank',
+              description: 'Promote or demote an open thread.',
+              options: [
+                { type: CommandOptionType.STRING, name: 'thread', description: 'Thread to re-rank', required: true, autocomplete: true },
+                {
+                  type: CommandOptionType.STRING,
+                  name: 'level',
+                  description: 'major or minor',
+                  required: true,
+                  choices: [
+                    { name: 'major', value: 'major' },
+                    { name: 'minor', value: 'minor' }
+                  ]
+                },
+                { type: CommandOptionType.STRING, name: 'campaign', description: "Campaign slug (default: this channel's campaign)" }
+              ]
+            }
+          ]
         }
       ]
     });
@@ -185,6 +272,43 @@ export default class Campaign extends GeneralCommand {
   async resolve(ctx: CommandContext, slug?: string): Promise<CampaignRecord | null> {
     if (slug) return scribe.getCampaign(slug.trim().toLowerCase());
     return this.currentCampaign(ctx);
+  }
+
+  /** Display text for a thread id, read fresh so the reply always shows current text. */
+  private async threadText(slug: string, id: string): Promise<string> {
+    const rows = await scribe.listThreads(slug, 'all');
+    return rows.find((r) => r.id === id)?.text ?? id;
+  }
+
+  /** Same lookup as resolve(), but usable from an autocomplete context (channel-only). */
+  private async resolveForAutocomplete(ctx: { channelID: string }, slug?: string): Promise<CampaignRecord | null> {
+    if (slug) return scribe.getCampaign(slug.trim().toLowerCase());
+    const { campaigns, default: fallback } = await scribe.listCampaigns();
+    const here = campaigns.find((c) => c.voice_channel_id === ctx.channelID || c.text_channel_id === ctx.channelID);
+    const target = here?.slug ?? fallback;
+    if (!target) return null;
+    return scribe.getCampaign(target);
+  }
+
+  /**
+   * Autocomplete for the `thread` option on close / reopen / rank: open threads for
+   * close and rank, recently closed ones for reopen. Name is the text clamped to 100,
+   * value is the id. Reads only - the close/reopen/rank permission gate is in run().
+   */
+  async autocomplete(ctx: AutocompleteContext) {
+    const action = ctx.subcommands[1];
+    if (ctx.focused !== 'thread' || !action) return [];
+    const t = ctx.options.thread[action];
+    const query = ((t?.thread as string) ?? '').trim().toLowerCase();
+    try {
+      const camp = await this.resolveForAutocomplete(ctx, t?.campaign as string | undefined);
+      if (!camp) return [];
+      const rows = await scribe.listThreads(camp.slug, action === 'reopen' ? 'closed' : 'open');
+      const matching = query ? rows.filter((r) => r.text.toLowerCase().includes(query)) : rows;
+      return matching.slice(0, 25).map((r) => ({ name: r.text.slice(0, 100) || r.id, value: r.id }));
+    } catch {
+      return [];
+    }
   }
 
   async run(ctx: CommandContext) {
@@ -371,6 +495,43 @@ export default class Campaign extends GeneralCommand {
             }`,
             ephemeral: true
           };
+        }
+
+        case 'threads': {
+          const camp = await this.resolve(ctx, ctx.options.threads.campaign as string | undefined);
+          if (!camp) return { content: 'No campaign found for this channel.', ephemeral: true };
+          const closed = (ctx.options.threads.closed as boolean | undefined) ?? false;
+          const rows = await scribe.listThreads(camp.slug, closed ? 'closed' : 'open');
+          return { embeds: [closed ? closedThreadsEmbed(camp, rows) : openThreadsEmbed(camp, rows)], ephemeral: true };
+        }
+
+        case 'thread': {
+          const action = ctx.subcommands[1];
+          const t = ctx.options.thread[action];
+          const camp = await this.resolve(ctx, t.campaign as string | undefined);
+          if (!camp) return { content: 'No campaign found for this channel.', ephemeral: true };
+          if (!canActOnThreads(camp, actor, isAdmin))
+            return { content: `Only a player, GM or server manager can use threads on **${camp.name}**.`, ephemeral: true };
+          const id = t.thread as string;
+          if (!id) return { content: 'Pick a thread to act on.', ephemeral: true };
+
+          if (action === 'close') {
+            const how = (t.how as 'resolved' | 'retired') ?? 'resolved';
+            const reason = t.reason as string | undefined;
+            await scribe.closeThread(camp.slug, id, { how, reason, actor });
+            return { content: `Closed: ${clampField(await this.threadText(camp.slug, id))}`, ephemeral: true };
+          }
+          if (action === 'reopen') {
+            await scribe.reopenThread(camp.slug, id, actor);
+            return { content: `Reopened: ${clampField(await this.threadText(camp.slug, id))}`, ephemeral: true };
+          }
+          if (action === 'rank') {
+            const level = t.level as 'major' | 'minor';
+            await scribe.setThreadImportance(camp.slug, id, { importance: level, actor });
+            const label = level === 'major' ? 'Now major' : 'Now minor';
+            return { content: `${label}: ${clampField(await this.threadText(camp.slug, id))}`, ephemeral: true };
+          }
+          return { content: 'Unknown thread subcommand.', ephemeral: true };
         }
 
         default:

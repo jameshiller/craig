@@ -113,6 +113,15 @@ export interface GlossaryView {
   tokens_est: number;
 }
 
+export interface ThreadRow {
+  id: string;
+  text: string;
+  importance: 'major' | 'minor';
+  status: 'open' | 'resolved' | 'retired';
+  opened: string | null;
+  closed_by?: string | null;
+}
+
 export const scribe = {
   health: () => request<{ ok: boolean; campaigns: number; default: string }>('GET', '/health'),
 
@@ -154,10 +163,27 @@ export const scribe = {
     request<GlossaryView>('GET', `/campaigns/${encodeURIComponent(slug)}/glossary`),
 
   removeGlossary: (slug: string, term: string, actor: string) =>
-    request<{ glossary: string[] }>('DELETE', `/campaigns/${encodeURIComponent(slug)}/glossary/${encodeURIComponent(term)}`, undefined, { actor })
+    request<{ glossary: string[] }>('DELETE', `/campaigns/${encodeURIComponent(slug)}/glossary/${encodeURIComponent(term)}`, undefined, { actor }),
+
+  listThreads: (slug: string, status: 'open' | 'closed' | 'all' = 'open') =>
+    request<ThreadRow[]>('GET', `/campaigns/${encodeURIComponent(slug)}/threads`, undefined, { status }),
+
+  closeThread: (slug: string, id: string, body: { how: 'resolved' | 'retired'; reason?: string; actor: string }) =>
+    request<ThreadRow>('POST', `/campaigns/${encodeURIComponent(slug)}/threads/${encodeURIComponent(id)}/close`, body),
+
+  reopenThread: (slug: string, id: string, actor: string) =>
+    request<ThreadRow>('POST', `/campaigns/${encodeURIComponent(slug)}/threads/${encodeURIComponent(id)}/reopen`, { actor }),
+
+  setThreadImportance: (slug: string, id: string, body: { importance: 'major' | 'minor'; actor: string }) =>
+    request<ThreadRow>('PATCH', `/campaigns/${encodeURIComponent(slug)}/threads/${encodeURIComponent(id)}`, body)
 };
 
 /** GM on that campaign, or a Discord admin. */
 export function canManageCampaign(campaign: CampaignRecord, userId: string, isAdmin: boolean): boolean {
   return isAdmin || (campaign.gm_ids ?? []).includes(userId);
+}
+
+/** Any player registered on the campaign, a GM of it, or a Discord admin. */
+export function canActOnThreads(campaign: CampaignRecord, userId: string, isAdmin: boolean): boolean {
+  return isAdmin || (campaign.gm_ids ?? []).includes(userId) || !!campaign.players[userId];
 }
